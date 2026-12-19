@@ -1,0 +1,31 @@
+Raise CAP_SYS_NICE into the effective set before the setpriority fallback.
+
+adjust_thread_priority() prefers RTKit; when RTKit is unavailable it falls back to
+setpriority(), which requires CAP_SYS_NICE in the *effective* set. Sunshine holds the
+cap in its permitted set but clears it from effective after the EGL high-priority
+context (graphics.cpp does raise→use→drop). graphics.cpp raises it for its own use;
+this fallback path forgot to. Mirror that raise so the fallback can elevate the
+audio / stream-send threads when a realtime broker (rtkit) isn't present — e.g. a
+container that runs Sunshine with CAP_SYS_NICE but no rtkit-daemon.
+
+--- a/src/platform/linux/misc.cpp
++++ b/src/platform/linux/misc.cpp
+@@ -541,6 +541,18 @@ namespace platf {
+ 
+     if (!success) {
+       // This will run on FreeBSD OR Linux if RTKit failed/was missing
++#if !defined(__FreeBSD__)
++      // setpriority needs CAP_SYS_NICE in the effective set; we hold it in permitted
++      // but clear it from effective after the EGL high-priority context (graphics.cpp).
++      // Raise it here so the RTKit-missing fallback can still elevate the thread.
++      if (cap_t _caps = cap_get_proc()) {
++        cap_value_t _sys_nice = CAP_SYS_NICE;
++        if (cap_set_flag(_caps, CAP_EFFECTIVE, 1, &_sys_nice, CAP_SET) == 0) {
++          cap_set_proc(_caps);
++        }
++        cap_free(_caps);
++      }
++#endif
+       if (setpriority(PRIO_PROCESS, 0, linux_nice) == -1) {
+         BOOST_LOG(warning) << "setpriority failed for nice "sv << linux_nice << ": "sv << strerror(errno);
+       } else {

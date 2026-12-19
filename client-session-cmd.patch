@@ -1,0 +1,156 @@
+diff --git a/src/config.cpp b/src/config.cpp
+index e0e8647..ee4f34a 100644
+--- a/src/config.cpp
++++ b/src/config.cpp
+@@ -1461,9 +1461,11 @@ namespace config {
+     for (auto &[_, prep_cmd] : jsonTree.get_child("prep_cmd"s)) {
+       auto do_cmd = prep_cmd.get_optional<std::string>("do"s);
+       auto undo_cmd = prep_cmd.get_optional<std::string>("undo"s);
++      auto connect_cmd = prep_cmd.get_optional<std::string>("connect"s);
++      auto disconnect_cmd = prep_cmd.get_optional<std::string>("disconnect"s);
+       auto elevated = prep_cmd.get_optional<bool>("elevated"s);
+ 
+-      input.emplace_back(do_cmd.value_or(""), undo_cmd.value_or(""), elevated.value_or(false));
++      input.emplace_back(do_cmd.value_or(""), undo_cmd.value_or(""), connect_cmd.value_or(""), disconnect_cmd.value_or(""), elevated.value_or(false));
+     }
+   }
+ 
+diff --git a/src/config.h b/src/config.h
+index 7861538..b2ccefd 100644
+--- a/src/config.h
++++ b/src/config.h
+@@ -331,11 +331,15 @@ namespace config {
+      *
+      * @param do_cmd Command to run before the application starts.
+      * @param undo_cmd Command to run after the application exits.
++     * @param connect_cmd Command to run when a client attaches to the running application.
++     * @param disconnect_cmd Command to run when the last client detaches from the running application.
+      * @param elevated Whether the command should run with elevated privileges.
+      */
+-    prep_cmd_t(std::string &&do_cmd, std::string &&undo_cmd, bool &&elevated):
++    prep_cmd_t(std::string &&do_cmd, std::string &&undo_cmd, std::string &&connect_cmd, std::string &&disconnect_cmd, bool &&elevated):
+         do_cmd(std::move(do_cmd)),
+         undo_cmd(std::move(undo_cmd)),
++        connect_cmd(std::move(connect_cmd)),
++        disconnect_cmd(std::move(disconnect_cmd)),
+         elevated(std::move(elevated)) {
+     }
+ 
+@@ -352,6 +356,8 @@ namespace config {
+ 
+     std::string do_cmd;  ///< Command to run before the application starts.
+     std::string undo_cmd;  ///< Command to run after the application exits.
++    std::string connect_cmd;  ///< Command to run when a client attaches to the running application.
++    std::string disconnect_cmd;  ///< Command to run when the last client detaches from the running application.
+     bool elevated;  ///< Whether the process should be launched elevated.
+   };
+ 
+diff --git a/src/process.cpp b/src/process.cpp
+index 8a35cca..281f421 100644
+--- a/src/process.cpp
++++ b/src/process.cpp
+@@ -284,6 +284,37 @@ namespace proc {
+     return 0;
+   }
+ 
++  void proc_t::run_session_prep_cmds(bool connect, int width, int height, int framerate) {
++    if (!running()) {
++      return;
++    }
++
++    auto env = _env;
++    env["SUNSHINE_CLIENT_WIDTH"] = std::to_string(width);
++    env["SUNSHINE_CLIENT_HEIGHT"] = std::to_string(height);
++    env["SUNSHINE_CLIENT_FPS"] = std::to_string(framerate);
++
++    for (auto &prep_cmd : _app.prep_cmds) {
++      const auto &cmd = connect ? prep_cmd.connect_cmd : prep_cmd.disconnect_cmd;
++      if (cmd.empty()) {
++        continue;
++      }
++
++      boost::filesystem::path working_dir = _app.working_dir.empty() ?
++                                              find_working_directory(cmd, env) :
++                                              boost::filesystem::path(_app.working_dir);
++      BOOST_LOG(info) << "Executing "sv << (connect ? "Connect"sv : "Disconnect"sv) << " Cmd: ["sv << cmd << ']';
++
++      std::error_code ec;
++      auto child = platf::run_command(prep_cmd.elevated, true, cmd, working_dir, env, _pipe.get(), ec, nullptr);
++      if (ec) {
++        BOOST_LOG(error) << "Couldn't run ["sv << cmd << "]: System: "sv << ec.message();
++        continue;
++      }
++      child.detach();
++    }
++  }
++
+   int proc_t::running() {
+ #ifndef _WIN32
+     // On POSIX OSes, we must periodically wait for our children to avoid
+@@ -704,10 +735,14 @@ namespace proc {
+           for (auto &prep_cmd : config::sunshine.prep_cmds) {
+             auto do_cmd = parse_env_val(this_env, prep_cmd.do_cmd);
+             auto undo_cmd = parse_env_val(this_env, prep_cmd.undo_cmd);
++            auto connect_cmd = parse_env_val(this_env, prep_cmd.connect_cmd);
++            auto disconnect_cmd = parse_env_val(this_env, prep_cmd.disconnect_cmd);
+ 
+             prep_cmds.emplace_back(
+               std::move(do_cmd),
+               std::move(undo_cmd),
++              std::move(connect_cmd),
++              std::move(disconnect_cmd),
+               std::move(prep_cmd.elevated)
+             );
+           }
+@@ -720,11 +755,15 @@ namespace proc {
+           for (auto &[_, prep_node] : prep_nodes) {
+             auto do_cmd = prep_node.get_optional<std::string>("do"s);
+             auto undo_cmd = prep_node.get_optional<std::string>("undo"s);
++            auto connect_cmd = prep_node.get_optional<std::string>("connect"s);
++            auto disconnect_cmd = prep_node.get_optional<std::string>("disconnect"s);
+             auto elevated = prep_node.get_optional<bool>("elevated");
+ 
+             prep_cmds.emplace_back(
+               parse_env_val(this_env, do_cmd.value_or("")),
+               parse_env_val(this_env, undo_cmd.value_or("")),
++              parse_env_val(this_env, connect_cmd.value_or("")),
++              parse_env_val(this_env, disconnect_cmd.value_or("")),
+               std::move(elevated.value_or(false))
+             );
+           }
+diff --git a/src/process.h b/src/process.h
+index 75a9de0..8268829 100644
+--- a/src/process.h
++++ b/src/process.h
+@@ -151,6 +151,11 @@ namespace proc {
+      */
+     void terminate();
+ 
++    /**
++     * @brief Run each prep command's connect (connect=true) or disconnect (connect=false) hook for the running app, exporting the client's display params. No-op when no app is running.
++     */
++    void run_session_prep_cmds(bool connect, int width, int height, int framerate);
++
+   private:
+     int _app_id;
+ 
+diff --git a/src/stream.cpp b/src/stream.cpp
+index 1291c9c..adea89b 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -2243,6 +2243,7 @@ namespace stream {
+ #if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
+           system_tray::update_tray_pausing(proc::proc.get_last_run_app_name());
+ #endif
++          proc::proc.run_session_prep_cmds(false, session.config.monitor.width, session.config.monitor.height, session.config.monitor.framerate);
+         } else {
+           // We have no app running and also no clients anymore.
+           revert_display_config = true;
+@@ -2299,6 +2300,7 @@ namespace stream {
+ #if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
+         system_tray::update_tray_playing(proc::proc.get_last_run_app_name());
+ #endif
++        proc::proc.run_session_prep_cmds(true, session.config.monitor.width, session.config.monitor.height, session.config.monitor.framerate);
+       }
+ 
+       return 0;
